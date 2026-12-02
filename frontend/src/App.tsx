@@ -1,21 +1,32 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2 } from 'lucide-react';
-import { CATEGORY_MAP, INITIAL_COMPLAINTS } from './data/seed';
+import { CATEGORY_MAP } from './data/seed';
 import { Lang } from './data/i18n';
 import { CategoryCode, ComplaintRecord } from './types/complaint';
-import { submitComplaintToBackend } from './services/api';
+import {
+  addComplaintNote,
+  AdminAccount,
+  ApiError,
+  deleteComplaint,
+  getAdminDashboard,
+  getCurrentAdmin,
+  loginAdmin,
+  logoutAdmin,
+  routeComplaint,
+  submitComplaintToBackend,
+} from './services/api';
 import { AppPortal, CitizenHeader, CitizenRoute } from './components/CitizenHeader';
 import { SubmitComplaintPage } from './pages/SubmitComplaintPage';
 import { SubmissionConfirmationPage } from './pages/SubmissionConfirmationPage';
 import { TrackStatusPage } from './pages/TrackStatusPage';
 import { HowItWorksPage } from './pages/HowItWorksPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
-import { ModelLabPage } from './pages/ModelLabPage';
+import { AdminLoginPage } from './pages/AdminLoginPage';
 
 function parseHashLocation(): { portal: AppPortal; citizenRoute: CitizenRoute } {
   const hash = window.location.hash.replace(/^#/, '') || '/';
   if (hash.startsWith('/admin')) return { portal: 'admin', citizenRoute: 'submit' };
-  if (hash.startsWith('/model-lab')) return { portal: 'model-lab', citizenRoute: 'submit' };
+  if (hash.startsWith('/model-lab')) return { portal: 'admin', citizenRoute: 'submit' };
   if (hash.startsWith('/track')) return { portal: 'citizen', citizenRoute: 'track' };
   if (hash.startsWith('/confirmation')) return { portal: 'citizen', citizenRoute: 'confirmation' };
   if (hash.startsWith('/how-it-works')) return { portal: 'citizen', citizenRoute: 'how-it-works' };
@@ -27,9 +38,13 @@ export function App() {
   const [portal, setPortal] = useState<AppPortal>(initial.portal);
   const [citizenRoute, setCitizenRoute] = useState<CitizenRoute>(initial.citizenRoute);
   const [lang, setLang] = useState<Lang>('bn');
-  const [complaints, setComplaints] = useState<ComplaintRecord[]>(INITIAL_COMPLAINTS);
-  const [latestComplaintId, setLatestComplaintId] = useState<string>('cmp-4812');
-  const [trackedCode, setTrackedCode] = useState<string>('SC-2026-04812');
+  const [complaints, setComplaints] = useState<ComplaintRecord[]>([]);
+  const [adminComplaints, setAdminComplaints] = useState<ComplaintRecord[]>([]);
+  const [adminAccount, setAdminAccount] = useState<AdminAccount | null>(null);
+  const [adminChecking, setAdminChecking] = useState(false);
+  const [adminLoadError, setAdminLoadError] = useState<string | null>(null);
+  const [latestComplaintId, setLatestComplaintId] = useState<string>('');
+  const [trackedCode, setTrackedCode] = useState<string>('');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -45,6 +60,37 @@ export function App() {
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
+
+  useEffect(() => {
+    if (portal !== 'admin') return;
+
+    let active = true;
+    setAdminChecking(true);
+    setAdminLoadError(null);
+    getCurrentAdmin()
+      .then(async (account) => {
+        const dashboard = await getAdminDashboard();
+        if (active) {
+          setAdminAccount(account);
+          setAdminComplaints(dashboard.complaints);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setAdminAccount(null);
+        setAdminComplaints([]);
+        if (!(error instanceof ApiError && error.status === 401)) {
+          setAdminLoadError(error instanceof Error ? error.message : 'Could not load admin portal.');
+        }
+      })
+      .finally(() => {
+        if (active) setAdminChecking(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [portal]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -65,8 +111,8 @@ export function App() {
 
   const navigatePortal = (nextPortal: AppPortal) => {
     setPortal(nextPortal);
+    if (nextPortal !== 'admin') setAdminComplaints([]);
     if (nextPortal === 'admin') window.location.hash = '/admin';
-    else if (nextPortal === 'model-lab') window.location.hash = '/model-lab';
     else window.location.hash = citizenRoute === 'submit' ? '/' : `/${citizenRoute}`;
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -105,45 +151,56 @@ export function App() {
     );
   };
 
-  const handleAdminConfirmRoute = (complaintId: string, finalCategory: CategoryCode) => {
-    const meta = CATEGORY_MAP[finalCategory];
-    setComplaints((prev) =>
-      prev.map((c) => {
-        if (c.id !== complaintId) return c;
-        return {
-          ...c,
-          category: finalCategory,
-          categorySource: 'admin',
-          needsReview: false,
-          status: 'assigned',
-          departmentEn: meta.departmentEn,
-          departmentBn: meta.departmentBn,
-          timeline: c.timeline.map((step) =>
-            step.id === 't2'
-              ? {
-                  ...step,
-                  completed: true,
-                  current: true,
-                  detail: `Confirmed & routed to ${meta.departmentEn}`,
-                }
-              : step,
-          ),
-        };
-      }),
-    );
+  const handleAdminLogin = async (email: string, password: string) => {
+    const account = await loginAdmin(email, password);
+    setAdminLoadError(null);
+    setAdminChecking(true);
+    try {
+      const dashboard = await getAdminDashboard();
+      setAdminAccount(account);
+      setAdminComplaints(dashboard.complaints);
+    } catch (error) {
+      try {
+        await logoutAdmin();
+      } catch (logoutError) {
+        throw new Error(
+          `${error instanceof Error ? error.message : 'Could not load the admin dashboard.'} ` +
+            `The session could not be revoked: ${
+              logoutError instanceof Error ? logoutError.message : 'unknown error'
+            }`,
+        );
+      }
+      throw error;
+    } finally {
+      setAdminChecking(false);
+    }
   };
 
-  const handleAddNote = (complaintId: string, note: string, isPublic: boolean) => {
-    setComplaints((prev) =>
-      prev.map((c) => {
-        if (c.id !== complaintId) return c;
-        return {
-          ...c,
-          departmentNote: isPublic ? `Department note: ${note}` : c.departmentNote,
-          internalNotes: [...c.internalNotes, note],
-        };
-      }),
-    );
+  const handleAdminLogout = async () => {
+    await logoutAdmin();
+    setAdminAccount(null);
+    setAdminComplaints([]);
+  };
+
+  const refreshAdminComplaints = async () => {
+    const dashboard = await getAdminDashboard();
+    setAdminComplaints(dashboard.complaints);
+  };
+
+  const handleAdminConfirmRoute = async (complaintId: string, finalCategory: CategoryCode) => {
+    await routeComplaint(complaintId, finalCategory);
+    await refreshAdminComplaints();
+  };
+
+  const handleAddNote = async (complaintId: string, note: string, isPublic: boolean) => {
+    await addComplaintNote(complaintId, note, isPublic);
+    await refreshAdminComplaints();
+  };
+
+  const handleDeleteComplaint = async (complaintId: string) => {
+    await deleteComplaint(complaintId);
+    setAdminComplaints((prev) => prev.filter((complaint) => complaint.id !== complaintId));
+    setComplaints((prev) => prev.filter((complaint) => complaint.id !== complaintId));
   };
 
   const handleEscalate = (complaintId: string, reason: string) => {
@@ -162,6 +219,14 @@ export function App() {
 
   const latestComplaint =
     complaints.find((c) => c.id === latestComplaintId) || complaints[0];
+  const activeCitizenRoute =
+    citizenRoute === 'confirmation' && !latestComplaint ? 'submit' : citizenRoute;
+
+  useEffect(() => {
+    if (citizenRoute === 'confirmation' && !latestComplaint) {
+      window.location.hash = '/';
+    }
+  }, [citizenRoute, latestComplaint]);
 
   return (
     <>
@@ -170,12 +235,12 @@ export function App() {
           <CitizenHeader
             lang={lang}
             onToggleLang={() => setLang((l) => (l === 'bn' ? 'en' : 'bn'))}
-            activeRoute={citizenRoute}
+            activeRoute={activeCitizenRoute}
             onNavigateCitizen={navigateCitizen}
             onNavigatePortal={navigatePortal}
           />
 
-          {citizenRoute === 'submit' && (
+          {activeCitizenRoute === 'submit' && (
             <SubmitComplaintPage
               lang={lang}
               onSubmitComplaint={handleSubmitComplaint}
@@ -183,7 +248,7 @@ export function App() {
             />
           )}
 
-          {citizenRoute === 'confirmation' && latestComplaint && (
+          {activeCitizenRoute === 'confirmation' && latestComplaint && (
             <SubmissionConfirmationPage
               lang={lang}
               complaint={latestComplaint}
@@ -197,7 +262,7 @@ export function App() {
             />
           )}
 
-          {citizenRoute === 'track' && (
+          {activeCitizenRoute === 'track' && (
             <TrackStatusPage
               lang={lang}
               complaints={complaints}
@@ -207,27 +272,37 @@ export function App() {
             />
           )}
 
-          {citizenRoute === 'how-it-works' && (
+          {activeCitizenRoute === 'how-it-works' && (
             <HowItWorksPage
               onStartComplaint={() => navigateCitizen('submit')}
-              onOpenModelLab={() => navigatePortal('model-lab')}
             />
           )}
         </>
       )}
 
-      {portal === 'admin' && (
-        <AdminDashboardPage
-          complaints={complaints}
-          onConfirmAndRoute={handleAdminConfirmRoute}
-          onAddNote={handleAddNote}
-          onNavigatePortal={navigatePortal}
-          onToast={showToast}
+      {portal === 'admin' && adminChecking && (
+        <main className="admin-login-page" role="status">Checking admin session…</main>
+      )}
+
+      {portal === 'admin' && !adminChecking && !adminAccount && (
+        <AdminLoginPage
+          error={adminLoadError}
+          onLogin={handleAdminLogin}
+          onNavigateCitizen={() => navigatePortal('citizen')}
         />
       )}
 
-      {portal === 'model-lab' && (
-        <ModelLabPage onNavigatePortal={navigatePortal} onToast={showToast} />
+      {portal === 'admin' && !adminChecking && adminAccount && (
+        <AdminDashboardPage
+          admin={adminAccount}
+          complaints={adminComplaints}
+          onConfirmAndRoute={handleAdminConfirmRoute}
+          onAddNote={handleAddNote}
+          onDeleteComplaint={handleDeleteComplaint}
+          onLogout={handleAdminLogout}
+          onNavigatePortal={navigatePortal}
+          onToast={showToast}
+        />
       )}
 
       {toastMsg && (

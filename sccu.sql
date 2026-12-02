@@ -1,5 +1,5 @@
 -- =====================================================================
- — Smart Service Complaint Management (CSE299)
+-- Smart Service Complaint Management (CSE299)
 --  PostgreSQL 14+ schema: citizen portal, admin panel, ML predictions,
 --  workflow tracking and the Model Lab.
 -- =====================================================================
@@ -19,7 +19,7 @@ CREATE TYPE dialect_code     AS ENUM
   ('standard', 'chittagong', 'sylhet', 'mymensingh', 'barishal', 'noakhali', 'unknown');
 CREATE TYPE severity_level   AS ENUM ('low', 'medium', 'high');
 CREATE TYPE category_source  AS ENUM ('model', 'citizen', 'admin');
-CREATE TYPE model_kind       AS ENUM ('svm', 'zero_shot', 'fine_tuned', 'lora', 'llm', 'asr');
+CREATE TYPE model_kind       AS ENUM ('fine_tuned', 'lora', 'llm', 'asr');
 CREATE TYPE attachment_kind  AS ENUM ('audio', 'photo');
 CREATE TYPE admin_role       AS ENUM ('super_admin', 'dept_admin', 'officer', 'analyst');
 CREATE TYPE job_status       AS ENUM ('queued', 'running', 'done', 'failed');
@@ -68,7 +68,7 @@ CREATE TABLE areas (
 CREATE TABLE admin_users (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   email         citext NOT NULL UNIQUE,
-  password_hash text NOT NULL,                   -- bcrypt / argon2, never plain text
+  password_hash text NOT NULL,                   -- salted scrypt hash, never plain text
   full_name     text NOT NULL,
   role          admin_role NOT NULL,
   department_id smallint REFERENCES departments(id) ON DELETE SET NULL,
@@ -120,7 +120,7 @@ CREATE TABLE citizens (
 );
 
 -- ---------------------------------------------------------------------
--- 5. ML models registry (all 5 classifiers + 2 ASR models)
+-- 5. ML models registry (3 active classifiers + 2 ASR models)
 -- ---------------------------------------------------------------------
 CREATE TABLE ml_models (
   id            smallserial PRIMARY KEY,
@@ -398,9 +398,6 @@ INSERT INTO categories (code, name_en, name_bn, department_id, color_hex) VALUES
   ('Food',             'Food',             'খাদ্য',           6, '#E88FC4');
 
 INSERT INTO ml_models (name, version, kind, provider, artifact_path, is_primary, metrics) VALUES
-  ('TF-IDF + SVM',        'v1', 'svm',        'local', 'multilingual_grievance_svm_pipeline.pkl', false,
-     '{"dialect_bn_750":0.5067,"dialect_banglish_750":0.7067}'),
-  ('Zero-shot mDeBERTa',  'v1', 'zero_shot',  'huggingface', 'MoritzLaurer/mDeBERTa-v3-base-mnli-xnli', false, NULL),
   ('Fine-tuned mDeBERTa', 'v1', 'fine_tuned', 'local', 'fine_tuned_mdeberta_grievance', false,
      '{"dialect_bn_750":0.784,"dialect_banglish_750":0.6213}'),
   ('LoRA mDeBERTa',       'v1', 'lora',       'local', 'mdeberta_lora_robust_model', true,
@@ -409,4 +406,3 @@ INSERT INTO ml_models (name, version, kind, provider, artifact_path, is_primary,
      '{"orig_bn":0.90,"dialect_bn":0.855,"dialect_banglish":0.78}'),
   ('Groq Whisper',        'large-v3', 'asr', 'groq', 'whisper-large-v3', false, NULL),
   ('Regional Whisper',    'medium',   'asr', 'huggingface', 'bengaliAI/tugstugi_bengaliai-regional-asr_whisper-medium', true, NULL);
-

@@ -1,10 +1,48 @@
-import { ChangeEvent, FormEvent, useRef, useState } from 'react';
-import { Camera, CheckCircle2, MapPin, Mic, Square, Volume2 } from 'lucide-react';
+import { FormEvent, useRef, useState } from 'react';
+import { CheckCircle2, MapPin, Mic, Square, Volume2 } from 'lucide-react';
 import { CATEGORIES, VOICE_SAMPLE_PRESETS } from '../data/seed';
 import { copy, Lang } from '../data/i18n';
 import { detectScriptAndDialect } from '../services/api';
 import { useAccessibleFormValidation } from '../utils/formAriaSync';
 import { CategoryChip } from '../components/CategoryBadge';
+
+interface BrowserSpeechRecognitionResult {
+  readonly 0: { readonly transcript: string };
+}
+
+interface BrowserSpeechRecognitionResults {
+  readonly length: number;
+  readonly [index: number]: BrowserSpeechRecognitionResult;
+}
+
+interface BrowserSpeechRecognitionEvent {
+  readonly results: BrowserSpeechRecognitionResults;
+}
+
+interface BrowserSpeechRecognitionErrorEvent {
+  readonly error: string;
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((event: BrowserSpeechRecognitionEvent) => void) | null;
+  onerror: ((event: BrowserSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type BrowserSpeechRecognitionConstructor = new () => BrowserSpeechRecognition;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: BrowserSpeechRecognitionConstructor;
+    webkitSpeechRecognition?: BrowserSpeechRecognitionConstructor;
+  }
+}
 
 interface SubmitComplaintPageProps {
   lang: Lang;
@@ -13,7 +51,6 @@ interface SubmitComplaintPageProps {
     inputMode: 'text' | 'voice';
     areaText: string;
     phone?: string;
-    photoName?: string;
     audioDurationSec?: number;
     audioUrl?: string;
   }) => Promise<void>;
@@ -28,17 +65,18 @@ export function SubmitComplaintPage({
   const t = copy[lang];
   const formRef = useRef<HTMLFormElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const recordStartRef = useRef<number>(0);
+  const transcriptRef = useRef('');
+  const recognitionFeedbackRef = useRef<string | null>(null);
 
   const [text, setText] = useState(
     'তিন দিন ধরি ট্যাংক পুরা শুকনা, মোটর চালাইলে খালি বাতাসের আওয়াজ আইয়ে।',
   );
   const [areaText, setAreaText] = useState('হালিশহর, ওয়ার্ড ২৬, চট্টগ্রাম');
   const [phone, setPhone] = useState('');
-  const [photoName, setPhotoName] = useState<string | undefined>(undefined);
   const [geoCoords, setGeoCoords] = useState<string | undefined>(undefined);
   const [inputMode, setInputMode] = useState<'text' | 'voice'>('text');
   const [isRecording, setIsRecording] = useState(false);
@@ -54,59 +92,101 @@ export function SubmitComplaintPage({
 
   const toggleRecording = async () => {
     if (isRecording) {
-      recorderRef.current?.stop();
+      recognitionRef.current?.stop();
+      if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
       setIsRecording(false);
       return;
     }
 
     setVoiceFeedback(null);
-    if (!navigator.mediaDevices?.getUserMedia) {
-      // Fallback to dialect voice sample if microphone API unavailable
-      const sample = VOICE_SAMPLE_PRESETS[0];
-      setText(sample.text);
-      setInputMode('voice');
-      setAudioDurationSec(11);
-      setVoiceFeedback('Microphone unavailable in this context — loaded Chittagong voice sample.');
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setVoiceFeedback(t.voiceUnsupported);
       return;
     }
 
+    setText('');
+    setInputMode('voice');
+    setAudioDurationSec(undefined);
+    transcriptRef.current = '';
+    recognitionFeedbackRef.current = null;
+
+    let stream: MediaStream | undefined;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const recorder = new MediaRecorder(stream);
-      audioChunksRef.current = [];
-      recordStartRef.current = Date.now();
+      if (navigator.mediaDevices?.getUserMedia && typeof MediaRecorder !== 'undefined') {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
-      };
-
-      recorder.onstop = () => {
-        const elapsed = Math.max(2, Math.round((Date.now() - recordStartRef.current) / 1000));
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        const url = URL.createObjectURL(blob);
-        setAudioUrl(url);
-        setAudioDurationSec(elapsed);
-        setInputMode('voice');
-        stream.getTracks().forEach((track) => track.stop());
-
-        // Populate ASR preview text if user hasn't typed custom text
-        if (!text.trim()) {
-          setText(VOICE_SAMPLE_PRESETS[0].regionalAsr);
+      const recognition = new SpeechRecognition();
+      recognition.lang = 'bn-BD';
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+      recognition.onresult = (event) => {
+        const transcript = Array.from(
+          { length: event.results.length },
+          (_, index) => event.results[index][0]?.transcript ?? '',
+        ).join('').trim();
+        if (transcript) {
+          transcriptRef.current = transcript;
+          setText(transcript);
+          setInputMode('voice');
+          setVoiceFeedback(t.voiceTranscribing);
         }
-        setVoiceFeedback(
-          `Voice clip captured (${elapsed}s). Regional ASR ready for classification.`,
-        );
       };
+      recognition.onerror = (event) => {
+        if (event.error === 'aborted') return;
+        const feedback =
+          event.error === 'not-allowed' || event.error === 'service-not-allowed'
+            ? t.voicePermissionDenied
+            : event.error === 'no-speech'
+              ? t.voiceNoSpeech
+              : t.voiceRecognitionError;
+        recognitionFeedbackRef.current = feedback;
+        setVoiceFeedback(feedback);
+      };
+      recognition.onend = () => {
+        setIsRecording(false);
+        if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+        setVoiceFeedback(
+          transcriptRef.current ? t.voiceTranscribed : recognitionFeedbackRef.current || t.voiceNoSpeech,
+        );
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = recognition;
 
-      recorderRef.current = recorder;
-      recorder.start();
+      if (stream) {
+        const recorder = new MediaRecorder(stream);
+        audioChunksRef.current = [];
+        recordStartRef.current = Date.now();
+        recorder.ondataavailable = (event) => {
+          if (event.data.size > 0) audioChunksRef.current.push(event.data);
+        };
+        recorder.onstop = () => {
+          const elapsed = Math.max(2, Math.round((Date.now() - recordStartRef.current) / 1000));
+          const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+          const url = URL.createObjectURL(blob);
+          setAudioUrl(url);
+          setAudioDurationSec(elapsed);
+          stream?.getTracks().forEach((track) => track.stop());
+        };
+        recorderRef.current = recorder;
+        recorder.start();
+      }
+
+      recognition.start();
       setIsRecording(true);
-    } catch {
-      const sample = VOICE_SAMPLE_PRESETS[0];
-      setText(sample.text);
-      setInputMode('voice');
-      setAudioDurationSec(11);
-      setVoiceFeedback('Mic permission declined — loaded sample dialect voice transcript.');
+      setVoiceFeedback(t.voiceListening);
+    } catch (error) {
+      if (recorderRef.current?.state === 'recording') recorderRef.current.stop();
+      else stream?.getTracks().forEach((track) => track.stop());
+      recognitionRef.current = null;
+      setIsRecording(false);
+      setVoiceFeedback(
+        error instanceof DOMException && error.name === 'NotAllowedError'
+          ? t.voicePermissionDenied
+          : t.voiceRecognitionError,
+      );
     }
   };
 
@@ -116,11 +196,6 @@ export function SubmitComplaintPage({
     setInputMode('voice');
     setAudioDurationSec(9);
     setVoiceFeedback(`Loaded sample regional voice (${sample.label}).`);
-  };
-
-  const handlePhotoSelect = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) setPhotoName(file.name);
   };
 
   const handleLocation = () => {
@@ -158,7 +233,6 @@ export function SubmitComplaintPage({
         inputMode,
         areaText: areaText.trim(),
         phone: phone.trim() || undefined,
-        photoName,
         audioDurationSec,
         audioUrl,
       });
@@ -375,7 +449,7 @@ export function SubmitComplaintPage({
                 </div>
               </div>
 
-              {/* Photo & Geolocation buttons */}
+              {/* Geolocation */}
               <div
                 style={{
                   display: 'flex',
@@ -387,24 +461,6 @@ export function SubmitComplaintPage({
                   marginBottom: '1.25rem',
                 }}
               >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="visually-hidden"
-                  onChange={handlePhotoSelect}
-                  aria-label={t.addPhoto}
-                />
-                <button
-                  type="button"
-                  className="btn btn-outline"
-                  onClick={() => fileInputRef.current?.click()}
-                  style={{ borderStyle: 'dashed', minHeight: 40, fontSize: '0.86rem' }}
-                >
-                  <Camera size={16} aria-hidden="true" />
-                  {photoName ? photoName : t.addPhoto}
-                </button>
-
                 <button
                   type="button"
                   className="btn btn-outline"
@@ -415,7 +471,7 @@ export function SubmitComplaintPage({
                   {geoCoords ? geoCoords : t.addLocation}
                 </button>
 
-                {(photoName || geoCoords) && (
+                {geoCoords && (
                   <span
                     style={{
                       display: 'inline-flex',

@@ -16,8 +16,21 @@ import {
 
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
 
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+  ) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
 async function requestApi<T>(path: string, init: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${path}`, init);
+  const response = await fetch(`${API_BASE_URL}${path}`, {
+    ...init,
+    credentials: 'include',
+  });
   if (!response.ok) {
     const body = await response.text();
     let message = body;
@@ -29,9 +42,90 @@ async function requestApi<T>(path: string, init: RequestInit): Promise<T> {
         // Keep the response body as the error message when it is not JSON.
       }
     }
-    throw new Error(message || `Request failed (${response.status} ${response.statusText})`);
+    throw new ApiError(message || `Request failed (${response.status} ${response.statusText})`, response.status);
   }
   return (await response.json()) as T;
+}
+
+export interface AdminAccount {
+  id: string;
+  email: string;
+  fullName: string;
+  role: 'super_admin' | 'dept_admin' | 'officer' | 'analyst';
+  departmentId: number | null;
+}
+
+export async function loginAdmin(email: string, password: string): Promise<AdminAccount> {
+  return requestApi<AdminAccount>('/admin/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export async function getCurrentAdmin(): Promise<AdminAccount> {
+  return requestApi<AdminAccount>('/admin/auth/me', { method: 'GET' });
+}
+
+export async function logoutAdmin(): Promise<void> {
+  await requestApi<{ success: boolean }>('/admin/auth/logout', { method: 'POST' });
+}
+
+export interface AdminDepartment {
+  id: number;
+  name: string;
+}
+
+export async function getAdminDepartments(): Promise<AdminDepartment[]> {
+  return requestApi('/admin/departments', { method: 'GET' });
+}
+
+export async function createAdminAccount(payload: {
+  email: string;
+  fullName: string;
+  password: string;
+  role: AdminAccount['role'];
+  departmentId: number | null;
+}): Promise<AdminAccount> {
+  return requestApi('/admin/accounts', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function getAdminDashboard(): Promise<{ complaints: ComplaintRecord[] }> {
+  return requestApi('/admin/dashboard', { method: 'GET' });
+}
+
+export async function routeComplaint(
+  complaintId: string,
+  category: CategoryCode,
+): Promise<void> {
+  await requestApi(`/complaints/${encodeURIComponent(complaintId)}/route`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category }),
+  });
+}
+
+export async function addComplaintNote(
+  complaintId: string,
+  body: string,
+  isPublic: boolean,
+): Promise<void> {
+  await requestApi(`/complaints/${encodeURIComponent(complaintId)}/notes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ body, isPublic }),
+  });
+}
+
+export async function deleteComplaint(complaintId: string): Promise<void> {
+  await requestApi<{ success: boolean }>(
+    `/admin/complaints/${encodeURIComponent(complaintId)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export function detectScriptAndDialect(text: string): {
@@ -147,8 +241,6 @@ export function heuristicPredictCategory(text: string): {
     ? matched.reason
     : 'Routed using dominant service-request cues in the complaint text.';
 
-  const altCat: CategoryCode = bestCat === 'Food' ? 'Waste' : bestCat === 'Electricity' ? 'Healthcare' : 'Water';
-
   const predictions: ModelPrediction[] = [
     {
       modelKey: 'qwen',
@@ -181,27 +273,6 @@ export function heuristicPredictCategory(text: string): {
       latencyMs: 110,
       note: 'Full fine-tune baseline.',
     },
-    {
-      modelKey: 'zero_shot',
-      modelName: 'Zero-shot mDeBERTa',
-      kind: 'zero_shot',
-      predictedCategory: altCat,
-      confidence: 0.39,
-      latencyLabel: '0.29 s',
-      latencyMs: 290,
-      note: 'Zero-shot NLI hypothesis scoring.',
-    },
-    {
-      modelKey: 'svm',
-      modelName: 'TF-IDF + SVM',
-      kind: 'svm',
-      predictedCategory: bestCat,
-      confidence: 0.28,
-      confidenceLabel: 'margin 0.28',
-      latencyLabel: '4 ms',
-      latencyMs: 4,
-      note: 'Fast linear n-gram baseline.',
-    },
   ];
 
   return { category: bestCat, confidence: 0.86, reason, predictions };
@@ -223,6 +294,12 @@ export async function submitComplaintToBackend(payload: {
   });
 }
 
+export async function getComplaintByTrackingCode(trackingCode: string): Promise<ComplaintRecord> {
+  return requestApi<ComplaintRecord>(`/complaints/${encodeURIComponent(trackingCode.trim())}`, {
+    method: 'GET',
+  });
+}
+
 export async function runModelLabCompare(text: string): Promise<{
   predictions: ModelPrediction[];
   asr: AsrTranscription[];
@@ -230,13 +307,13 @@ export async function runModelLabCompare(text: string): Promise<{
   return requestApi('/model-lab/compare', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, models: ['fine_tuned', 'lora', 'qwen'] }),
   });
 }
 
 export async function runModelLabBatchEvaluation(
   rows: BatchDatasetRow[],
-  models: Array<'qwen' | 'lora' | 'fine_tuned' | 'zero_shot' | 'svm'>,
+  models: Array<'qwen' | 'lora' | 'fine_tuned'>,
 ): Promise<BatchModelResult[]> {
   const response = await requestApi<{ results: BatchModelResult[] }>('/model-lab/evaluate', {
     method: 'POST',
@@ -248,18 +325,16 @@ export async function runModelLabBatchEvaluation(
 
 export function runClientBatchEvaluation(
   rows: BatchDatasetRow[],
-  selectedModels: Array<'qwen' | 'lora' | 'fine_tuned' | 'zero_shot' | 'svm'>,
+  selectedModels: Array<'qwen' | 'lora' | 'fine_tuned'>,
 ): BatchModelResult[] {
   const labels = CATEGORIES.map((c) => c.code);
   const modelMeta: Record<
-    'qwen' | 'lora' | 'fine_tuned' | 'zero_shot' | 'svm',
+    'qwen' | 'lora' | 'fine_tuned',
     { name: string; avgLatencyMs: number; baseNoise: number }
   > = {
     qwen: { name: 'Qwen via Groq', avgLatencyMs: 890, baseNoise: 0.08 },
     lora: { name: 'LoRA mDeBERTa (ours)', avgLatencyMs: 120, baseNoise: 0.13 },
     fine_tuned: { name: 'Fine-tuned mDeBERTa', avgLatencyMs: 112, baseNoise: 0.21 },
-    zero_shot: { name: 'Zero-shot mDeBERTa', avgLatencyMs: 305, baseNoise: 0.45 },
-    svm: { name: 'TF-IDF + SVM', avgLatencyMs: 4, baseNoise: 0.32 },
   };
 
   return selectedModels.map((key) => {
@@ -281,7 +356,7 @@ export function runClientBatchEvaluation(
             ? labels[(actualIdx + 1) % labels.length]
             : row.category;
       } else if (deterministicRoll < modelMeta[key].baseNoise) {
-        predicted = labels[(actualIdx + (key === 'zero_shot' ? 2 : 1)) % labels.length];
+        predicted = labels[(actualIdx + 1) % labels.length];
       }
 
       const predIdx = labels.indexOf(predicted);

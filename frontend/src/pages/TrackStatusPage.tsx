@@ -4,6 +4,7 @@ import { copy, Lang } from '../data/i18n';
 import { ComplaintRecord } from '../types/complaint';
 import { CategoryChip } from '../components/CategoryBadge';
 import { bindModalLightDismiss } from '../utils/formAriaSync';
+import { ApiError, getComplaintByTrackingCode } from '../services/api';
 
 interface TrackStatusPageProps {
   lang: Lang;
@@ -21,33 +22,64 @@ export function TrackStatusPage({
   onToast,
 }: TrackStatusPageProps) {
   const t = copy[lang];
-  const [query, setQuery] = useState(initialTrackingCode || 'SC-2026-04812');
-  const [selectedCode, setSelectedCode] = useState(initialTrackingCode || 'SC-2026-04812');
+  const [query, setQuery] = useState(initialTrackingCode || '');
+  const [selectedCode, setSelectedCode] = useState(initialTrackingCode || '');
+  const [fetchedComplaint, setFetchedComplaint] = useState<ComplaintRecord | null>(null);
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [escalationReason, setEscalationReason] = useState(
     'No field update after 7 days; requesting ward councillor review.',
   );
   const escalateDialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
-    if (initialTrackingCode) {
-      setQuery(initialTrackingCode);
-      setSelectedCode(initialTrackingCode);
-    }
-  }, [initialTrackingCode]);
-
-  useEffect(() => {
     return bindModalLightDismiss(escalateDialogRef.current);
   }, []);
 
   const normalized = selectedCode.trim().toUpperCase();
-  const matched = complaints.find(
+  const localComplaint = complaints.find(
     (c) =>
       c.trackingCode.toUpperCase() === normalized || c.shortId.toUpperCase() === normalized,
   );
+  const matched =
+    fetchedComplaint?.trackingCode.toUpperCase() === normalized
+      ? fetchedComplaint
+      : localComplaint;
+
+  const searchTrackingCode = async (trackingCode: string) => {
+    const code = trackingCode.trim().toUpperCase();
+    setSelectedCode(code);
+    setSearchError(null);
+    setFetchedComplaint(null);
+    if (!code) {
+      setSearchError('Enter a tracking ID to search.');
+      return;
+    }
+
+    setIsSearching(true);
+    try {
+      const complaint = await getComplaintByTrackingCode(code);
+      setFetchedComplaint(complaint);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        setSearchError(`No complaint matched ${code}. Check the tracking ID and try again.`);
+      } else {
+        setSearchError(error instanceof Error ? error.message : 'Could not load complaint status.');
+      }
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!initialTrackingCode) return;
+    setQuery(initialTrackingCode);
+    void searchTrackingCode(initialTrackingCode);
+  }, [initialTrackingCode]);
 
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
-    setSelectedCode(query.trim());
+    void searchTrackingCode(query);
   };
 
   const handleEscalateSubmit = (e: FormEvent) => {
@@ -112,54 +144,22 @@ export function TrackStatusPage({
           </form>
         </search>
 
-        {/* Quick-try sample tracking IDs */}
-        <div
-          style={{
-            marginTop: '0.85rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem',
-            flexWrap: 'wrap',
-            fontSize: '0.78rem',
-            color: 'var(--text-muted)',
-          }}
-        >
-          <span>Sample IDs:</span>
-          {complaints.slice(0, 4).map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              onClick={() => {
-                setQuery(c.trackingCode);
-                setSelectedCode(c.trackingCode);
-              }}
-              style={{
-                border: '1px solid var(--border-subtle)',
-                background:
-                  matched?.trackingCode === c.trackingCode ? 'var(--bg-plum-pill)' : 'var(--bg-subtle)',
-                color: matched?.trackingCode === c.trackingCode ? 'var(--plum)' : 'var(--text-secondary)',
-                borderRadius: 'var(--radius-pill)',
-                padding: '0.2rem 0.65rem',
-                fontSize: '0.76rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-              }}
-            >
-              {c.trackingCode}
-            </button>
-          ))}
-        </div>
       </section>
 
-      {!matched ? (
+      {isSearching ? (
+        <div className="card" style={{ padding: '2rem', textAlign: 'center' }} role="status">
+          Searching for complaint…
+        </div>
+      ) : searchError ? (
         <div className="card" style={{ padding: '2rem', textAlign: 'center' }}>
-          <h2 style={{ margin: '0 0 0.4rem', fontSize: '1.1rem' }}>Tracking ID not found</h2>
+          <h2 style={{ margin: '0 0 0.4rem', fontSize: '1.1rem' }}>
+            {selectedCode ? 'Unable to find complaint' : 'Enter a tracking ID'}
+          </h2>
           <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-            No complaint matched <strong>{selectedCode}</strong>. Check the code or pick one of the
-            sample IDs above.
+            {searchError}
           </p>
         </div>
-      ) : (
+      ) : matched ? (
         <div className="confirmation-grid" style={{ alignItems: 'start' }}>
           {/* Progress Timeline Card */}
           <section className="card" style={{ padding: '1.45rem 1.6rem' }} aria-label="Complaint progress">
@@ -311,7 +311,7 @@ export function TrackStatusPage({
             </div>
           </aside>
         </div>
-      )}
+      ) : null}
 
       {/* Escalation Modal */}
       <dialog ref={escalateDialogRef} aria-labelledby="escalate-dialog-title">

@@ -7,22 +7,37 @@ import {
   Pause,
   Play,
   Settings,
+  Trash2,
+  UserPlus,
 } from 'lucide-react';
-import { CATEGORIES, CATEGORY_MAP, DEFAULT_DEPARTMENT_COUNTS } from '../data/seed';
+import { CATEGORIES, CATEGORY_MAP } from '../data/seed';
 import { CategoryCode, ComplaintRecord, ComplaintStatus } from '../types/complaint';
 import { AppPortal } from '../components/CitizenHeader';
 import { bindModalLightDismiss } from '../utils/formAriaSync';
 import { CategoryChip } from '../components/CategoryBadge';
+import { AdminAccount } from '../services/api';
+import { AdminAccountCreatePage } from './AdminAccountCreatePage';
+import { ModelLabPage } from './ModelLabPage';
 
 interface AdminDashboardPageProps {
+  admin: AdminAccount;
   complaints: ComplaintRecord[];
-  onConfirmAndRoute: (complaintId: string, finalCategory: CategoryCode) => void;
-  onAddNote: (complaintId: string, note: string, isPublic: boolean) => void;
+  onConfirmAndRoute: (complaintId: string, finalCategory: CategoryCode) => Promise<void>;
+  onAddNote: (complaintId: string, note: string, isPublic: boolean) => Promise<void>;
+  onDeleteComplaint: (complaintId: string) => Promise<void>;
+  onLogout: () => Promise<void>;
   onNavigatePortal: (portal: AppPortal) => void;
   onToast: (msg: string) => void;
 }
 
-type AdminSection = 'all' | 'needs_review' | CategoryCode | 'analytics' | 'settings';
+type AdminSection =
+  | 'all'
+  | 'needs_review'
+  | CategoryCode
+  | 'analytics'
+  | 'settings'
+  | 'accounts'
+  | 'model-lab';
 
 const STATUS_LABELS: Record<ComplaintStatus, string> = {
   submitted: 'Submitted',
@@ -34,15 +49,39 @@ const STATUS_LABELS: Record<ComplaintStatus, string> = {
   escalated: 'Escalated',
 };
 
+function wasCreatedToday(value: string, today: Date): boolean {
+  const formatted = /^(\d{1,2}) ([A-Za-z]{3}) (\d{4}), (\d{2}):(\d{2})$/.exec(value);
+  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const created = formatted
+    ? new Date(
+        Number(formatted[3]),
+        monthNames.indexOf(formatted[2]),
+        Number(formatted[1]),
+        Number(formatted[4]),
+        Number(formatted[5]),
+      )
+    : new Date(value);
+  return (
+    !Number.isNaN(created.getTime()) &&
+    created.getFullYear() === today.getFullYear() &&
+    created.getMonth() === today.getMonth() &&
+    created.getDate() === today.getDate()
+  );
+}
+
 export function AdminDashboardPage({
+  admin,
   complaints,
   onConfirmAndRoute,
   onAddNote,
+  onDeleteComplaint,
+  onLogout,
   onNavigatePortal,
   onToast,
 }: AdminDashboardPageProps) {
+  const canModifyComplaints = admin.role !== 'analyst';
   const [section, setSection] = useState<AdminSection>('all');
-  const [selectedId, setSelectedId] = useState<string>('cmp-4807');
+  const [selectedId, setSelectedId] = useState<string>('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All');
   const [dialectFilter, setDialectFilter] = useState<string>('All');
   const [statusFilter, setStatusFilter] = useState<string>('All');
@@ -58,6 +97,8 @@ export function AdminDashboardPage({
   const noteDialogRef = useRef<HTMLDialogElement>(null);
   const [noteBody, setNoteBody] = useState('');
   const [noteIsPublic, setNoteIsPublic] = useState(true);
+  const [isDeletingComplaint, setIsDeletingComplaint] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Settings state (ML registry)
   const [primaryClassifier, setPrimaryClassifier] = useState<'lora' | 'qwen'>('lora');
@@ -88,12 +129,14 @@ export function AdminDashboardPage({
 
   const filteredComplaints = useMemo(() => {
     return complaints.filter((c) => {
-      if (section === 'needs_review' && !c.needsReview) return false;
+      if (section === 'needs_review' && !c.needsReview && c.status !== 'needs_review') return false;
       if (
         section !== 'all' &&
         section !== 'needs_review' &&
         section !== 'analytics' &&
         section !== 'settings' &&
+        section !== 'accounts' &&
+        section !== 'model-lab' &&
         c.category !== section
       ) {
         return false;
@@ -109,39 +152,39 @@ export function AdminDashboardPage({
   }, [complaints, section, categoryFilter, dialectFilter, statusFilter]);
 
   const selectedComplaint =
-    complaints.find((c) => c.id === selectedId) || filteredComplaints[0] || complaints[0];
+    complaints.find((c) => c.id === selectedId) || filteredComplaints[0];
 
   useEffect(() => {
     if (selectedComplaint) {
       setFinalCategory(selectedComplaint.category);
       setIsPlayingAudio(false);
-      setAudioProgress(selectedComplaint.id === 'cmp-4807' ? 0.33 : 0);
+      setAudioProgress(0);
     }
   }, [selectedComplaint?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Department counts combining baseline Chattogram dataset counts + live changes
   const deptCounts = useMemo(() => {
-    const counts = { ...DEFAULT_DEPARTMENT_COUNTS };
-    const extraComplaints = complaints.filter((c) => !c.id.startsWith('cmp-4'));
-    extraComplaints.forEach((c) => {
-      counts[c.category] = (counts[c.category] || 0) + 1;
+    const counts = Object.fromEntries(CATEGORIES.map((category) => [category.code, 0])) as Record<
+      CategoryCode,
+      number
+    >;
+    complaints.forEach((complaint) => {
+      counts[complaint.category] += 1;
     });
     return counts;
   }, [complaints]);
 
-  const totalOpenCount = useMemo(
-    () => Object.values(deptCounts).reduce((a, b) => a + b, 0),
-    [deptCounts],
-  );
-
-  const liveNeedsReviewCount = useMemo(() => {
-    const baseDelta = complaints.filter((c) => c.needsReview).length - 2;
-    return Math.max(0, 23 + baseDelta);
-  }, [complaints]);
-
-  const liveNewToday = 38 + complaints.filter((c) => !c.id.startsWith('cmp-4')).length;
+  const liveNeedsReviewCount = complaints.filter(
+    (complaint) => complaint.needsReview || complaint.status === 'needs_review',
+  ).length;
+  const today = new Date();
+  const liveNewToday = complaints.filter((complaint) => wasCreatedToday(complaint.createdAt, today)).length;
+  const voiceToday = complaints.filter(
+    (complaint) => complaint.inputMode === 'voice' && wasCreatedToday(complaint.createdAt, today),
+  ).length;
   const liveCorrectionCount = complaints.filter((c) => c.citizenCorrected).length;
-  const correctionPct = (4.1 + liveCorrectionCount * 0.2).toFixed(1);
+  const correctionPct = complaints.length
+    ? ((liveCorrectionCount / complaints.length) * 100).toFixed(1)
+    : '0.0';
 
   const togglePlayAudio = () => {
     if (selectedComplaint?.audioUrl) {
@@ -161,17 +204,40 @@ export function AdminDashboardPage({
     setIsPlayingAudio((p) => !p);
   };
 
-  const handleSaveNote = (e: FormEvent) => {
+  const handleSaveNote = async (e: FormEvent) => {
     e.preventDefault();
     if (!selectedComplaint || !noteBody.trim()) return;
-    onAddNote(selectedComplaint.id, noteBody.trim(), noteIsPublic);
-    setNoteBody('');
-    noteDialogRef.current?.close();
-    onToast(
-      noteIsPublic
-        ? `Public department note added to ${selectedComplaint.trackingCode}`
-        : `Internal officer note saved on ${selectedComplaint.trackingCode}`,
+    try {
+      await onAddNote(selectedComplaint.id, noteBody.trim(), noteIsPublic);
+      setNoteBody('');
+      noteDialogRef.current?.close();
+      onToast(
+        noteIsPublic
+          ? `Public department note added to ${selectedComplaint.trackingCode}`
+          : `Internal officer note saved on ${selectedComplaint.trackingCode}`,
+      );
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'Could not save the note.');
+    }
+  };
+
+  const handleDeleteComplaint = async (complaint: ComplaintRecord) => {
+    const confirmed = window.confirm(
+      `Permanently delete complaint ${complaint.trackingCode}?\n\nThis also deletes its related predictions, notes, and history. This action cannot be undone.`,
     );
+    if (!confirmed) return;
+
+    setIsDeletingComplaint(true);
+    setDeleteError(null);
+    try {
+      await onDeleteComplaint(complaint.id);
+      setSelectedId('');
+      onToast(`Complaint ${complaint.trackingCode} deleted.`);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : 'Could not delete complaint.');
+    } finally {
+      setIsDeletingComplaint(false);
+    }
   };
 
   const durationSec = selectedComplaint?.audioDurationSec || 12;
@@ -187,6 +253,10 @@ export function AdminDashboardPage({
       ? 'Analytics & Dialect Telemetry'
       : section === 'settings'
       ? 'Model & Routing Settings'
+      : section === 'accounts'
+      ? 'Admin accounts'
+      : section === 'model-lab'
+      ? 'Model Lab'
       : `${section} queue`;
 
   return (
@@ -204,7 +274,7 @@ export function AdminDashboardPage({
               onClick={() => setSection('all')}
             >
               <span>All complaints</span>
-              <span style={{ opacity: 0.78, fontSize: '0.8rem' }}>{totalOpenCount}</span>
+              <span style={{ opacity: 0.78, fontSize: '0.8rem' }}>{complaints.length}</span>
             </button>
             <button
               type="button"
@@ -248,7 +318,8 @@ export function AdminDashboardPage({
           <button
             type="button"
             className="admin-nav-item"
-            onClick={() => onNavigatePortal('model-lab')}
+            aria-current={section === 'model-lab' ? 'page' : undefined}
+            onClick={() => setSection('model-lab')}
           >
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
               <FlaskConical size={15} aria-hidden="true" />
@@ -277,6 +348,19 @@ export function AdminDashboardPage({
               Settings
             </span>
           </button>
+          {admin.role === 'super_admin' && (
+            <button
+              type="button"
+              className="admin-nav-item"
+              aria-current={section === 'accounts' ? 'page' : undefined}
+              onClick={() => setSection('accounts')}
+            >
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                <UserPlus size={15} aria-hidden="true" />
+                Register admin
+              </span>
+            </button>
+          )}
           <button
             type="button"
             className="admin-nav-item"
@@ -288,21 +372,49 @@ export function AdminDashboardPage({
               Citizen Portal
             </span>
           </button>
+          <div
+            style={{
+              padding: '0.75rem',
+              color: 'rgba(255,255,255,0.65)',
+              fontSize: '0.76rem',
+              overflowWrap: 'anywhere',
+            }}
+          >
+            Signed in as {admin.fullName} · {admin.role.replace('_', ' ')}
+          </div>
+          <button
+            type="button"
+            className="admin-nav-item"
+            onClick={() => {
+              void onLogout().catch((error: unknown) =>
+                onToast(error instanceof Error ? error.message : 'Could not sign out.'),
+              );
+            }}
+          >
+            Sign out
+          </button>
         </div>
       </aside>
 
       {/* Main Content */}
       <main className="admin-main">
+        {section !== 'model-lab' && (
         <div className="admin-topbar">
           <div>
             <h1 style={{ margin: 0, fontSize: '1.45rem', fontWeight: 700 }}>{headingTitle}</h1>
             <p style={{ margin: '0.15rem 0 0', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
-              Sample data · Chattogram City Corporation
+              {section === 'accounts'
+                ? 'Create accounts for trusted staff'
+                : complaints.length
+                ? 'Recent complaints visible to your account'
+                : 'No complaints submitted yet'}
             </p>
           </div>
 
-          {section !== 'analytics' && section !== 'settings' && (
-            <div className="filter-row" role="group" aria-label="Filter complaints">
+          {section !== 'analytics' &&
+            section !== 'settings' &&
+            section !== 'accounts' && (
+              <div className="filter-row" role="group" aria-label="Filter complaints">
               <select
                 aria-label="Filter by category"
                 className="filter-pill-select"
@@ -358,9 +470,14 @@ export function AdminDashboardPage({
             </div>
           )}
         </div>
+        )}
 
-        {/* Analytics View */}
-        {section === 'analytics' ? (
+        {/* Admin section content */}
+        {section === 'model-lab' ? (
+          <ModelLabPage embedded onToast={onToast} />
+        ) : section === 'accounts' ? (
+          <AdminAccountCreatePage onToast={onToast} />
+        ) : section === 'analytics' ? (
           <div style={{ display: 'grid', gap: '1.25rem' }}>
             <div className="kpi-grid">
               <div className="card kpi-card">
@@ -528,7 +645,7 @@ export function AdminDashboardPage({
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>New today</div>
                 <div className="kpi-value">{liveNewToday}</div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                  14 by voice
+                  {voiceToday} by voice
                 </div>
               </div>
               <div className="card kpi-card">
@@ -540,9 +657,9 @@ export function AdminDashboardPage({
               </div>
               <div className="card kpi-card">
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Avg. resolution</div>
-                <div className="kpi-value">2.4 d</div>
+                <div className="kpi-value">—</div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                  open complaints
+                  no resolution data yet
                 </div>
               </div>
               <div className="card kpi-card">
@@ -637,7 +754,9 @@ export function AdminDashboardPage({
                       {filteredComplaints.length === 0 && (
                         <tr>
                           <td colSpan={5} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-muted)' }}>
-                            No complaints match the current filters.
+                            {complaints.length === 0
+                              ? 'No complaints have been submitted yet.'
+                              : 'No complaints match the current filters.'}
                           </td>
                         </tr>
                       )}
@@ -838,9 +957,13 @@ export function AdminDashboardPage({
                       id="inspector-final-category"
                       className="brand-select"
                       value={finalCategory}
+                      disabled={!canModifyComplaints}
                       onChange={(e) => setFinalCategory(e.target.value as CategoryCode)}
                     >
-                      {CATEGORIES.map((c) => (
+                      {(admin.role === 'dept_admin' || admin.role === 'officer'
+                        ? CATEGORIES.filter((category) => category.code === selectedComplaint.category)
+                        : CATEGORIES
+                      ).map((c) => (
                         <option key={c.code} value={c.code}>
                           {c.nameEn}
                         </option>
@@ -849,16 +972,21 @@ export function AdminDashboardPage({
                   </div>
 
                   {/* Action Buttons */}
-                  <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
+                  {canModifyComplaints && <div style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
                     <button
                       type="button"
                       className="btn btn-primary"
                       style={{ flex: 1 }}
                       onClick={() => {
-                        onConfirmAndRoute(selectedComplaint.id, finalCategory);
-                        onToast(
-                          `${selectedComplaint.trackingCode} routed to ${CATEGORY_MAP[finalCategory].departmentEn}`,
-                        );
+                        void onConfirmAndRoute(selectedComplaint.id, finalCategory)
+                          .then(() =>
+                            onToast(
+                              `${selectedComplaint.trackingCode} routed to ${CATEGORY_MAP[finalCategory].departmentEn}`,
+                            ),
+                          )
+                          .catch((error: unknown) =>
+                            onToast(error instanceof Error ? error.message : 'Could not route complaint.'),
+                          );
                       }}
                     >
                       Confirm & route
@@ -870,7 +998,29 @@ export function AdminDashboardPage({
                     >
                       Add note
                     </button>
-                  </div>
+                  </div>}
+
+                  {deleteError && (
+                    <p role="alert" className="error-msg" style={{ display: 'block', marginTop: '0.75rem' }}>
+                      {deleteError}
+                    </p>
+                  )}
+                  {canModifyComplaints && (
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      disabled={isDeletingComplaint}
+                      onClick={() => void handleDeleteComplaint(selectedComplaint)}
+                      style={{
+                        marginTop: '0.75rem',
+                        color: 'var(--danger)',
+                        borderColor: 'var(--danger)',
+                      }}
+                    >
+                      <Trash2 size={15} aria-hidden="true" />
+                      {isDeletingComplaint ? 'Deleting…' : 'Delete complaint'}
+                    </button>
+                  )}
 
                   {selectedComplaint.internalNotes.length > 0 && (
                     <div

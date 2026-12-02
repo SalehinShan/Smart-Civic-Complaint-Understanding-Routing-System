@@ -1,8 +1,8 @@
-import { FlaskConical, ShieldCheck } from 'lucide-react';
+import { ShieldCheck } from 'lucide-react';
 import { copy, Lang } from '../data/i18n';
 
 export type CitizenRoute = 'submit' | 'confirmation' | 'track' | 'how-it-works';
-export type AppPortal = 'citizen' | 'admin' | 'model-lab';
+export type AppPortal = 'citizen' | 'admin';
 
 interface CitizenHeaderProps {
   lang: Lang;
@@ -83,15 +83,6 @@ export function CitizenHeader({
           >
             <ShieldCheck size={14} aria-hidden="true" />
             {t.navAdmin}
-          </button>
-          <button
-            type="button"
-            className="admin-shortcut"
-            onClick={() => onNavigatePortal('model-lab')}
-            title="Open CSE299 Model Lab"
-          >
-            <FlaskConical size={14} aria-hidden="true" />
-            {t.navModelLab}
           </button>
           <button
             type="button"

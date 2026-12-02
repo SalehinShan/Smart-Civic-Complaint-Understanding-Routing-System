@@ -4,10 +4,8 @@ import { CategoryChip } from '../components/CategoryBadge';
 
 export function HowItWorksPage({
   onStartComplaint,
-  onOpenModelLab,
 }: {
   onStartComplaint: () => void;
-  onOpenModelLab: () => void;
 }) {
   return (
     <main className="page-container" style={{ paddingBlock: '2.25rem 3.5rem' }}>
@@ -85,9 +83,6 @@ export function HowItWorksPage({
           </div>
         </div>
         <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-          <button type="button" className="btn btn-outline" onClick={onOpenModelLab}>
-            Open Model Lab
-          </button>
           <button type="button" className="btn btn-primary" onClick={onStartComplaint}>
             Submit a complaint <ArrowRight size={16} aria-hidden="true" />
           </button>

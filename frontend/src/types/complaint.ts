@@ -28,7 +28,7 @@ export type DialectCode =
   | 'noakhali'
   | 'unknown';
 
-export type ModelKind = 'svm' | 'zero_shot' | 'fine_tuned' | 'lora' | 'llm' | 'asr';
+export type ModelKind = 'fine_tuned' | 'lora' | 'llm' | 'asr';
 
 export interface CategoryMeta {
   code: CategoryCode;
@@ -53,7 +53,7 @@ export interface TimelineEvent {
 }
 
 export interface ModelPrediction {
-  modelKey: 'qwen' | 'lora' | 'fine_tuned' | 'zero_shot' | 'svm';
+  modelKey: 'qwen' | 'lora' | 'fine_tuned';
   modelName: string;
   kind: Exclude<ModelKind, 'asr'>;
   predictedCategory: CategoryCode;
@@ -90,6 +90,8 @@ export interface ComplaintRecord {
   categorySource: 'model' | 'citizen' | 'admin';
   confidence: number;
   reason: string;
+  fineTunedPred?: CategoryCode | null;
+  fineTunedConf?: number;
   loraPred: CategoryCode | null;
   loraConf: number;
   qwenPred: CategoryCode | null;
@@ -113,7 +115,7 @@ export interface BatchDatasetRow {
 }
 
 export interface BatchModelResult {
-  modelKey: 'qwen' | 'lora' | 'fine_tuned' | 'zero_shot' | 'svm';
+  modelKey: 'qwen' | 'lora' | 'fine_tuned';
   modelName: string;
   accuracy: number;
   macroF1: number;

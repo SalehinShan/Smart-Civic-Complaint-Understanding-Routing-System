@@ -8,26 +8,38 @@ Endpoints:
   POST /api/complaints/{id}/route   — admin confirm & route
   POST /api/complaints/{id}/notes   — add internal note
   POST /api/complaints/{id}/escalate — escalation
-  POST /api/model-lab/compare   — run all 5 classifiers on one text
+  POST /api/model-lab/compare   — compare active classifiers on one text
   GET  /health                  — health check
 """
 
 import os
 import re
 import logging
+import uuid
 from datetime import datetime
 from typing import Optional
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from database import engine, SessionLocal
+from admin_auth import (
+    _allowed_origins,
+    create_session,
+    get_client_ip,
+    get_current_admin,
+    hash_password,
+    require_same_origin,
+    revoke_session,
+    verify_password,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+_DUMMY_PASSWORD_HASH = hash_password("invalid-admin-password-dummy")
 
 # ── Lazy-import ML to avoid startup crash if models not yet downloaded ──
 ml = None
@@ -128,6 +140,19 @@ class EscalateRequest(BaseModel):
     escalatedTo: str = "Ward councillor"
 
 
+class AdminLoginRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    password: str = Field(..., min_length=1, max_length=1024)
+
+
+class AdminCreateRequest(BaseModel):
+    email: str = Field(..., min_length=3, max_length=320)
+    fullName: str = Field(..., min_length=1, max_length=200)
+    password: str = Field(..., min_length=12, max_length=1024)
+    role: str = "analyst"
+    departmentId: Optional[int] = None
+
+
 # ── Lifespan ────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -141,9 +166,10 @@ app = FastAPI(title="Civic Complaint Understanding System", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=sorted(_allowed_origins()),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
+    allow_credentials=True,
 )
 
 
@@ -160,6 +186,8 @@ def _build_complaint_response(row: dict, predictions: list[dict] | None = None) 
     created = row.get("created_at", datetime.now())
     created_str = _fmt_datetime(created) if isinstance(created, datetime) else str(created)
 
+    fine_tuned_pred = None
+    fine_tuned_conf = None
     lora_pred = None
     lora_conf = None
     qwen_pred = None
@@ -171,6 +199,9 @@ def _build_complaint_response(row: dict, predictions: list[dict] | None = None) 
             if p.get("modelKey") == "lora":
                 lora_pred = p["predictedCategory"]
                 lora_conf = p["confidence"]
+            elif p.get("modelKey") == "fine_tuned":
+                fine_tuned_pred = p["predictedCategory"]
+                fine_tuned_conf = p["confidence"]
             elif p.get("modelKey") == "qwen":
                 qwen_pred = p["predictedCategory"]
                 qwen_conf = p["confidence"]
@@ -192,11 +223,13 @@ def _build_complaint_response(row: dict, predictions: list[dict] | None = None) 
         "categorySource": row.get("category_source", "model"),
         "confidence": row.get("category_confidence", 0.0) or 0.0,
         "reason": row.get("category_reason", ""),
+        "fineTunedPred": fine_tuned_pred,
+        "fineTunedConf": fine_tuned_conf or 0.0,
         "loraPred": lora_pred,
         "loraConf": lora_conf or 0.0,
         "qwenPred": qwen_pred,
         "qwenConf": qwen_conf or 0.0,
-        "needsReview": row.get("needs_review", False),
+        "needsReview": row.get("needs_review", False) or row.get("status") == "needs_review",
         "status": row.get("status", "submitted"),
         "departmentEn": dept["en"],
         "departmentBn": dept["bn"],
@@ -251,6 +284,171 @@ def _build_complaint_response(row: dict, predictions: list[dict] | None = None) 
 @app.get("/")
 def home():
     return {"message": "Civic Complaint System API is running!"}
+
+
+@app.post("/api/admin/auth/login")
+def admin_login(req: AdminLoginRequest, request: Request, response: Response):
+    require_same_origin(request)
+    email = req.email.strip().lower()
+    try:
+        with SessionLocal() as session:
+            admin = session.execute(
+                text("""
+                    SELECT id, email, password_hash, full_name, role, department_id
+                    FROM admin_users
+                    WHERE lower(email) = :email AND is_active = true
+                """),
+                {"email": email},
+            ).mappings().first()
+
+        stored_hash = admin["password_hash"] if admin else _DUMMY_PASSWORD_HASH
+        password_matches = verify_password(req.password, stored_hash)
+        if not admin or not password_matches:
+            raise HTTPException(401, "Invalid email or password.")
+
+        with SessionLocal() as session:
+            session.execute(
+                text("UPDATE admin_users SET last_login_at = now() WHERE id = :admin_id"),
+                {"admin_id": admin["id"]},
+            )
+            session.commit()
+
+        create_session(str(admin["id"]), request, response)
+        return {
+            "id": str(admin["id"]),
+            "email": admin["email"],
+            "fullName": admin["full_name"],
+            "role": admin["role"],
+            "departmentId": admin["department_id"],
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.error("Admin login failed: %s", error)
+        raise HTTPException(503, "Admin authentication storage is unavailable.") from error
+
+
+@app.get("/api/admin/auth/me")
+def admin_me(admin: dict = Depends(get_current_admin)):
+    return {
+        "id": str(admin["id"]),
+        "email": admin["email"],
+        "fullName": admin["full_name"],
+        "role": admin["role"],
+        "departmentId": admin["department_id"],
+    }
+
+
+@app.post("/api/admin/auth/logout")
+def admin_logout(request: Request, response: Response):
+    require_same_origin(request)
+    try:
+        revoke_session(request, response)
+    except Exception as error:
+        logger.error("Admin logout failed: %s", error)
+        raise HTTPException(503, "Admin authentication storage is unavailable.") from error
+    return {"success": True}
+
+
+@app.post("/api/admin/accounts", status_code=201)
+def create_admin_account(
+    req: AdminCreateRequest,
+    request: Request,
+    admin: dict = Depends(get_current_admin),
+):
+    if admin["role"] != "super_admin":
+        raise HTTPException(403, "Only a super admin can create admin accounts.")
+
+    email = req.email.strip().lower()
+    full_name = req.fullName.strip()
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(422, "Enter a valid email address.")
+    if not full_name:
+        raise HTTPException(422, "Full name is required.")
+    if req.role not in {"super_admin", "dept_admin", "officer", "analyst"}:
+        raise HTTPException(422, "Invalid admin role.")
+    if req.role in {"dept_admin", "officer"} and req.departmentId is None:
+        raise HTTPException(422, "A department is required for this role.")
+    if req.role not in {"dept_admin", "officer"} and req.departmentId is not None:
+        raise HTTPException(422, "Only department admins and officers can be assigned a department.")
+
+    try:
+        with SessionLocal() as session:
+            if req.departmentId is not None:
+                department = session.execute(
+                    text("SELECT 1 FROM departments WHERE id = :department_id"),
+                    {"department_id": req.departmentId},
+                ).first()
+                if not department:
+                    raise HTTPException(422, "Department does not exist.")
+
+            existing = session.execute(
+                text("SELECT 1 FROM admin_users WHERE lower(email) = :email"),
+                {"email": email},
+            ).first()
+            if existing:
+                raise HTTPException(409, "An admin account with that email already exists.")
+
+            new_admin = session.execute(
+                text("""
+                    INSERT INTO admin_users (email, password_hash, full_name, role, department_id)
+                    VALUES (:email, :password_hash, :full_name, CAST(:role AS admin_role), :department_id)
+                    RETURNING id
+                """),
+                {
+                    "email": email,
+                    "password_hash": hash_password(req.password),
+                    "full_name": full_name,
+                    "role": req.role,
+                    "department_id": req.departmentId,
+                },
+            ).mappings().one()
+            session.execute(
+                text("""
+                    INSERT INTO audit_log
+                        (admin_user_id, action, entity_type, entity_id, after_data, ip_address)
+                    VALUES
+                        (CAST(:admin_id AS uuid), 'admin.create', 'admin_user', CAST(:new_admin_id AS text),
+                         jsonb_build_object('email', CAST(:email AS text), 'role', CAST(:role AS text)),
+                         CAST(:ip AS inet))
+                """),
+                {
+                    "admin_id": admin["id"],
+                    "new_admin_id": str(new_admin["id"]),
+                    "email": email,
+                    "role": req.role,
+                    "ip": get_client_ip(request),
+                },
+            )
+            session.commit()
+
+        return {
+            "id": str(new_admin["id"]),
+            "email": email,
+            "fullName": full_name,
+            "role": req.role,
+            "departmentId": req.departmentId,
+        }
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.error("Admin account creation failed: %s", error)
+        raise HTTPException(503, "Could not create the admin account.") from error
+
+
+@app.get("/api/admin/departments")
+def list_admin_departments(admin: dict = Depends(get_current_admin)):
+    if admin["role"] != "super_admin":
+        raise HTTPException(403, "Only a super admin can manage admin accounts.")
+    try:
+        with SessionLocal() as session:
+            departments = session.execute(
+                text("SELECT id, name_en AS name FROM departments WHERE is_active = true ORDER BY name_en")
+            ).mappings().all()
+        return [{"id": department["id"], "name": department["name"]} for department in departments]
+    except Exception as error:
+        logger.error("Could not load admin departments: %s", error)
+        raise HTTPException(503, "Could not load departments.") from error
 
 
 @app.get("/health")
@@ -311,7 +509,7 @@ def submit_complaint(req: SubmitComplaintRequest):
     ml_mod = get_ml()
     script, dialect = detect_script_and_dialect(req.text)
 
-    # Run all 5 classifiers
+    # Run the active fine-tuned, LoRA, and Qwen classifiers.
     predictions = ml_mod.predict_all(req.text)
     primary = ml_mod.determine_primary_category(predictions)
     if primary.get("error"):
@@ -382,8 +580,7 @@ def submit_complaint(req: SubmitComplaintRequest):
 
                 # Look up model_id
                 model_kind_map = {
-                    "svm": "svm", "fine_tuned": "fine_tuned",
-                    "lora": "lora", "zero_shot": "zero_shot", "qwen": "llm",
+                    "fine_tuned": "fine_tuned", "lora": "lora", "qwen": "llm",
                 }
                 mk = model_kind_map.get(pred["modelKey"], pred["modelKey"])
                 m_row = session.execute(
@@ -464,7 +661,7 @@ def get_complaint(tracking_code: str):
                     FROM complaints c
                     LEFT JOIN categories cat ON cat.id = c.category_id
                     LEFT JOIN departments d ON d.id = c.department_id
-                    WHERE c.tracking_code = :tc
+                    WHERE upper(c.tracking_code) = upper(trim(:tc))
                 """),
                 {"tc": tracking_code},
             ).mappings().first()
@@ -496,7 +693,18 @@ def get_complaint(tracking_code: str):
                 {"cid": str(row["id"])},
             ).mappings().all()
 
-        result = _build_complaint_response(dict(row))
+        model_keys_by_kind = {"fine_tuned": "fine_tuned", "lora": "lora", "llm": "qwen"}
+        prediction_records = [
+            {
+                "modelKey": model_keys_by_kind[pred["kind"]],
+                "predictedCategory": pred["predicted_category"],
+                "confidence": pred["confidence"],
+                "note": pred["reason"] or "",
+            }
+            for pred in preds
+            if pred["kind"] in model_keys_by_kind and pred["predicted_category"]
+        ]
+        result = _build_complaint_response(dict(row), prediction_records)
 
         # Enrich timeline from status history
         if history:
@@ -565,15 +773,23 @@ def get_complaint(tracking_code: str):
 
 # ── POST /api/complaints/{id}/correct ──────────────────────────────
 @app.post("/api/complaints/{complaint_id}/correct")
-def correct_category(complaint_id: str, req: CategoryCorrectionRequest):
+def correct_category(complaint_id: str, req: CategoryCorrectionRequest, request: Request):
     if req.newCategory not in VALID_CATEGORIES:
         raise HTTPException(400, f"Invalid category: {req.newCategory}")
+    if req.source not in {"citizen", "admin"}:
+        raise HTTPException(400, "Invalid correction source.")
+
+    admin = None
+    if req.source == "admin":
+        admin = get_current_admin(request)
+        if admin["role"] == "analyst":
+            raise HTTPException(403, "This admin role cannot modify complaints.")
 
     try:
         with SessionLocal() as session:
             # Get current category
             comp = session.execute(
-                text("SELECT id, category_id FROM complaints WHERE id = :cid::uuid"),
+                text("SELECT id, category_id, department_id FROM complaints WHERE id = CAST(:cid AS uuid)"),
                 {"cid": complaint_id},
             ).mappings().first()
             if not comp:
@@ -584,19 +800,23 @@ def correct_category(complaint_id: str, req: CategoryCorrectionRequest):
                 text("SELECT id, department_id FROM categories WHERE code = :code"),
                 {"code": req.newCategory},
             ).mappings().first()
+            if admin and admin["role"] in {"dept_admin", "officer"}:
+                if comp["department_id"] != admin["department_id"] or new_cat["department_id"] != admin["department_id"]:
+                    raise HTTPException(403, "This complaint is outside your department.")
 
             # Update complaint
             session.execute(
                 text("""
                     UPDATE complaints
-                    SET category_id = :new_cat_id, category_source = 'citizen',
+                    SET category_id = :new_cat_id, category_source = CAST(:source AS category_source),
                         department_id = :dept_id
-                    WHERE id = :cid::uuid
+                    WHERE id = CAST(:cid AS uuid)
                 """),
                 {
                     "new_cat_id": new_cat["id"],
                     "dept_id": new_cat["department_id"],
                     "cid": complaint_id,
+                    "source": req.source,
                 },
             )
 
@@ -604,16 +824,35 @@ def correct_category(complaint_id: str, req: CategoryCorrectionRequest):
             session.execute(
                 text("""
                     INSERT INTO category_corrections
-                        (complaint_id, old_category_id, new_category_id, corrected_by)
-                    VALUES (:cid::uuid, :old_id, :new_id, :source)
+                        (complaint_id, old_category_id, new_category_id, corrected_by, admin_user_id)
+                    VALUES (CAST(:cid AS uuid), :old_id, :new_id, :source,
+                            CAST(:admin_id AS uuid))
                 """),
                 {
                     "cid": complaint_id,
                     "old_id": comp["category_id"],
                     "new_id": new_cat["id"],
                     "source": req.source,
+                    "admin_id": admin["id"] if admin else None,
                 },
             )
+            if admin:
+                session.execute(
+                    text("""
+                        INSERT INTO audit_log
+                            (admin_user_id, action, entity_type, entity_id, after_data, ip_address)
+                        VALUES
+                                (CAST(:admin_id AS uuid), 'complaint.correct', 'complaint', CAST(:cid AS text),
+                                 jsonb_build_object('category', CAST(:category AS text)),
+                                 CAST(:ip AS inet))
+                    """),
+                    {
+                        "admin_id": admin["id"],
+                        "cid": complaint_id,
+                        "category": req.newCategory,
+                        "ip": get_client_ip(request),
+                    },
+                )
             session.commit()
 
         return {"success": True, "newCategory": req.newCategory}
@@ -626,9 +865,16 @@ def correct_category(complaint_id: str, req: CategoryCorrectionRequest):
 
 # ── POST /api/complaints/{id}/route ─────────────────────────────────
 @app.post("/api/complaints/{complaint_id}/route")
-def route_complaint(complaint_id: str, req: RouteRequest):
+def route_complaint(
+    complaint_id: str,
+    req: RouteRequest,
+    request: Request,
+    admin: dict = Depends(get_current_admin),
+):
     if req.category not in VALID_CATEGORIES:
         raise HTTPException(400, f"Invalid category: {req.category}")
+    if admin["role"] == "analyst":
+        raise HTTPException(403, "This admin role cannot modify complaints.")
 
     try:
         with SessionLocal() as session:
@@ -636,6 +882,22 @@ def route_complaint(complaint_id: str, req: RouteRequest):
                 text("SELECT id, department_id FROM categories WHERE code = :code"),
                 {"code": req.category},
             ).mappings().first()
+            complaint = session.execute(
+                text("SELECT department_id FROM complaints WHERE id = CAST(:cid AS uuid)"),
+                {"cid": complaint_id},
+            ).mappings().first()
+            if not complaint:
+                raise HTTPException(404, "Complaint not found.")
+            if admin["role"] in {"dept_admin", "officer"} and (
+                complaint["department_id"] != admin["department_id"]
+                or cat["department_id"] != admin["department_id"]
+            ):
+                raise HTTPException(403, "This complaint is outside your department.")
+
+            session.execute(
+                text("SELECT set_config('app.admin_user_id', :admin_id, true)"),
+                {"admin_id": str(admin["id"])},
+            )
 
             session.execute(
                 text("""
@@ -643,12 +905,28 @@ def route_complaint(complaint_id: str, req: RouteRequest):
                     SET category_id = :cat_id, category_source = 'admin',
                         department_id = :dept_id, needs_review = false,
                         status = 'assigned'
-                    WHERE id = :cid::uuid
+                    WHERE id = CAST(:cid AS uuid)
                 """),
                 {
                     "cat_id": cat["id"],
                     "dept_id": cat["department_id"],
                     "cid": complaint_id,
+                },
+            )
+            session.execute(
+                text("""
+                    INSERT INTO audit_log
+                        (admin_user_id, action, entity_type, entity_id, after_data, ip_address)
+                    VALUES
+                        (CAST(:admin_id AS uuid), 'complaint.route', 'complaint', CAST(:cid AS text),
+                         jsonb_build_object('category', CAST(:category AS text), 'status', 'assigned'),
+                         CAST(:ip AS inet))
+                """),
+                {
+                    "admin_id": admin["id"],
+                    "cid": complaint_id,
+                    "category": req.category,
+                    "ip": get_client_ip(request),
                 },
             )
             session.commit()
@@ -663,38 +941,150 @@ def route_complaint(complaint_id: str, req: RouteRequest):
 
 # ── POST /api/complaints/{id}/notes ─────────────────────────────────
 @app.post("/api/complaints/{complaint_id}/notes")
-def add_note(complaint_id: str, req: NoteRequest):
+def add_note(
+    complaint_id: str,
+    req: NoteRequest,
+    request: Request,
+    admin: dict = Depends(get_current_admin),
+):
+    if admin["role"] == "analyst":
+        raise HTTPException(403, "This admin role cannot modify complaints.")
+    if not req.body.strip() or len(req.body) > 4000:
+        raise HTTPException(422, "Note must contain 1 to 4000 characters.")
+
     try:
         with SessionLocal() as session:
+            complaint = session.execute(
+                text("SELECT status, department_id FROM complaints WHERE id = CAST(:cid AS uuid)"),
+                {"cid": complaint_id},
+            ).mappings().first()
+            if not complaint:
+                raise HTTPException(404, "Complaint not found.")
+            if admin["role"] in {"dept_admin", "officer"} and complaint["department_id"] != admin["department_id"]:
+                raise HTTPException(403, "This complaint is outside your department.")
+
             if req.isPublic:
-                # Add as public status_history note
                 session.execute(
                     text("""
                         INSERT INTO status_history
-                            (complaint_id, to_status, public_note)
-                        SELECT :cid::uuid, status, :note
-                        FROM complaints WHERE id = :cid::uuid
+                            (complaint_id, to_status, changed_by, public_note)
+                        VALUES (CAST(:cid AS uuid), CAST(:status AS complaint_status),
+                                CAST(:admin_id AS uuid), :note)
                     """),
-                    {"cid": complaint_id, "note": req.body},
+                    {
+                        "cid": complaint_id,
+                        "status": complaint["status"],
+                        "admin_id": admin["id"],
+                        "note": req.body.strip(),
+                    },
                 )
             else:
-                # For internal notes, we'd need admin_user_id — use a system placeholder
-                # In production this would come from the authenticated session
                 session.execute(
                     text("""
-                        INSERT INTO status_history
-                            (complaint_id, to_status, public_note)
-                        SELECT :cid::uuid, status, :note
-                        FROM complaints WHERE id = :cid::uuid
+                        INSERT INTO internal_notes (complaint_id, admin_user_id, body)
+                        VALUES (CAST(:cid AS uuid), CAST(:admin_id AS uuid), :note)
                     """),
-                    {"cid": complaint_id, "note": req.body},
+                    {"cid": complaint_id, "admin_id": admin["id"], "note": req.body.strip()},
                 )
+            session.execute(
+                text("""
+                    INSERT INTO audit_log
+                        (admin_user_id, action, entity_type, entity_id, after_data, ip_address)
+                    VALUES
+                        (CAST(:admin_id AS uuid), 'complaint.note', 'complaint', CAST(:cid AS text),
+                         jsonb_build_object('public', CAST(:is_public AS boolean)),
+                         CAST(:ip AS inet))
+                """),
+                {
+                    "admin_id": admin["id"],
+                    "cid": complaint_id,
+                    "is_public": req.isPublic,
+                    "ip": get_client_ip(request),
+                },
+            )
             session.commit()
 
         return {"success": True}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Add note failed: %s", e)
         raise HTTPException(500, str(e))
+
+
+# ── DELETE /api/admin/complaints/{id} ────────────────────────────────
+@app.delete("/api/admin/complaints/{complaint_id}")
+def delete_complaint(
+    complaint_id: str,
+    request: Request,
+    admin: dict = Depends(get_current_admin),
+):
+    if admin["role"] == "analyst":
+        raise HTTPException(403, "This admin role cannot delete complaints.")
+    try:
+        complaint_uuid = str(uuid.UUID(complaint_id))
+    except ValueError as error:
+        raise HTTPException(422, "Invalid complaint ID.") from error
+
+    try:
+        with SessionLocal() as session:
+            complaint = session.execute(
+                text("""
+                    SELECT c.id::text AS id, c.tracking_code, cat.code AS category,
+                           c.status, c.department_id, c.created_at
+                    FROM complaints c
+                    LEFT JOIN categories cat ON cat.id = c.category_id
+                    WHERE c.id = CAST(:cid AS uuid)
+                    FOR UPDATE OF c
+                """),
+                {"cid": complaint_uuid},
+            ).mappings().first()
+            if not complaint:
+                raise HTTPException(404, "Complaint not found.")
+            if (
+                admin["role"] in {"dept_admin", "officer"}
+                and complaint["department_id"] != admin["department_id"]
+            ):
+                raise HTTPException(403, "This complaint is outside your department.")
+
+            session.execute(
+                text("""
+                    INSERT INTO audit_log
+                        (admin_user_id, action, entity_type, entity_id, before_data, ip_address)
+                    VALUES
+                        (CAST(:admin_id AS uuid), 'complaint.delete', 'complaint', :cid,
+                         jsonb_build_object(
+                             'trackingCode', CAST(:tracking_code AS text),
+                             'category', CAST(:category AS text),
+                             'status', CAST(:status AS text),
+                             'departmentId', CAST(:department_id AS integer),
+                             'createdAt', CAST(:created_at AS text)
+                         ),
+                         CAST(:ip AS inet))
+                """),
+                {
+                    "admin_id": admin["id"],
+                    "cid": complaint["id"],
+                    "tracking_code": complaint["tracking_code"],
+                    "category": complaint["category"],
+                    "status": complaint["status"],
+                    "department_id": complaint["department_id"],
+                    "created_at": complaint["created_at"],
+                    "ip": get_client_ip(request),
+                },
+            )
+            session.execute(
+                text("DELETE FROM complaints WHERE id = CAST(:cid AS uuid)"),
+                {"cid": complaint["id"]},
+            )
+            session.commit()
+
+        return {"success": True, "trackingCode": complaint["tracking_code"]}
+    except HTTPException:
+        raise
+    except Exception as error:
+        logger.exception("Complaint deletion failed")
+        raise HTTPException(500, "Could not delete complaint.") from error
 
 
 # ── POST /api/complaints/{id}/escalate ──────────────────────────────
@@ -724,7 +1114,10 @@ def escalate_complaint(complaint_id: str, req: EscalateRequest):
 
 # ── POST /api/model-lab/compare ─────────────────────────────────────
 @app.post("/api/model-lab/compare")
-def model_lab_compare(req: ModelLabCompareRequest):
+def model_lab_compare(
+    req: ModelLabCompareRequest,
+    admin: dict = Depends(get_current_admin),
+):
     ml_mod = get_ml()
     model_keys = set(ml_mod.MODEL_PREDICTORS)
     invalid_models = sorted(set(req.models or []) - model_keys)
@@ -741,7 +1134,10 @@ def model_lab_compare(req: ModelLabCompareRequest):
 
 
 @app.post("/api/model-lab/evaluate")
-def model_lab_evaluate(req: BatchEvaluationRequest):
+def model_lab_evaluate(
+    req: BatchEvaluationRequest,
+    admin: dict = Depends(get_current_admin),
+):
     ml_mod = get_ml()
     categories = set(VALID_CATEGORIES)
     model_keys = set(ml_mod.MODEL_PREDICTORS)
@@ -821,23 +1217,31 @@ def model_lab_evaluate(req: BatchEvaluationRequest):
 
 # ── GET /api/admin/dashboard ────────────────────────────────────────
 @app.get("/api/admin/dashboard")
-def admin_dashboard():
+def admin_dashboard(admin: dict = Depends(get_current_admin)):
     try:
         with SessionLocal() as session:
-            # KPIs
-            kpis = session.execute(text("SELECT * FROM v_dashboard_kpis")).mappings().first()
+            department_filter = admin["department_id"] if admin["role"] in {"dept_admin", "officer"} else None
+            kpis = session.execute(
+                text("""
+                    SELECT count(*) AS total,
+                           count(*) FILTER (WHERE needs_review) AS needs_review,
+                           count(*) FILTER (WHERE status = 'resolved') AS resolved,
+                           count(*) FILTER (WHERE created_at >= current_date) AS today
+                    FROM complaints
+                    WHERE (CAST(:department_id AS smallint) IS NULL
+                           OR department_id = CAST(:department_id AS smallint))
+                """),
+                {"department_id": department_filter},
+            ).mappings().first()
 
-            # Department queues
-            queues = session.execute(text("SELECT * FROM v_department_queues")).mappings().all()
-
-            # Recent complaints
             complaints = session.execute(
                 text("""
-                    SELECT c.id, c.tracking_code, c.final_text, c.detected_dialect,
-                           c.input_mode, c.address_text, c.needs_review, c.status,
-                           c.created_at, cat.code AS category,
-                           lp.predicted_category_id, lc.code AS lora_pred,
-                           qp.predicted_category_id AS qwen_pred_id, qc.code AS qwen_pred
+                    SELECT c.id::text AS id, c.tracking_code, c.original_text, c.final_text,
+                           c.detected_script, c.detected_dialect, c.input_mode, c.address_text,
+                           c.category_source, c.category_confidence, c.category_reason,
+                           c.needs_review, c.status, c.created_at, cat.code AS category,
+                           c.department_id, lp.confidence AS lora_confidence, lc.code AS lora_pred,
+                           qp.confidence AS qwen_confidence, qc.code AS qwen_pred
                     FROM complaints c
                     LEFT JOIN categories cat ON cat.id = c.category_id
                     LEFT JOIN predictions lp ON lp.complaint_id = c.id
@@ -846,15 +1250,51 @@ def admin_dashboard():
                     LEFT JOIN predictions qp ON qp.complaint_id = c.id
                         AND qp.model_id = (SELECT id FROM ml_models WHERE kind = 'llm' LIMIT 1)
                     LEFT JOIN categories qc ON qc.id = qp.predicted_category_id
+                    WHERE (CAST(:department_id AS smallint) IS NULL
+                           OR c.department_id = CAST(:department_id AS smallint))
                     ORDER BY c.created_at DESC
                     LIMIT 50
                 """),
+                {"department_id": department_filter},
             ).mappings().all()
+            notes_by_complaint: dict[str, list[str]] = {}
+            complaint_ids = [complaint["id"] for complaint in complaints]
+            if complaint_ids:
+                notes = session.execute(
+                    text("""
+                        SELECT complaint_id::text AS complaint_id, body
+                        FROM internal_notes
+                        WHERE complaint_id::text = ANY(CAST(:complaint_ids AS text[]))
+                        ORDER BY created_at
+                    """),
+                    {"complaint_ids": complaint_ids},
+                ).mappings().all()
+                for note in notes:
+                    notes_by_complaint.setdefault(note["complaint_id"], []).append(note["body"])
 
         return {
             "kpis": dict(kpis) if kpis else {},
-            "queues": [dict(q) for q in queues],
-            "complaints": [dict(c) for c in complaints],
+            "complaints": [
+                {
+                    **_build_complaint_response(
+                        dict(complaint),
+                        [
+                            {
+                                "modelKey": "lora",
+                                "predictedCategory": complaint["lora_pred"],
+                                "confidence": complaint["lora_confidence"],
+                            },
+                            {
+                                "modelKey": "qwen",
+                                "predictedCategory": complaint["qwen_pred"],
+                                "confidence": complaint["qwen_confidence"],
+                            },
+                        ],
+                    ),
+                    "internalNotes": notes_by_complaint.get(complaint["id"], []),
+                }
+                for complaint in complaints
+            ],
         }
     except Exception as e:
         logger.error("Dashboard failed: %s", e)

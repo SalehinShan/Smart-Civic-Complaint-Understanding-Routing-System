@@ -1,13 +1,15 @@
 """
 ML Model Inference Module
 =========================
-Loads all 5 classifiers and exposes a uniform predict interface.
+Loads the active classifiers and exposes a uniform predict interface.
 Models are loaded lazily on first use to keep startup fast.
 """
 
 import os
 import time
 import logging
+import inspect
+import json
 from typing import Optional
 from pathlib import Path
 
@@ -28,63 +30,13 @@ LABEL_MAP = {
 }
 LABEL_LIST = [LABEL_MAP[i] for i in range(6)]
 REVERSE_LABEL = {v: k for k, v in LABEL_MAP.items()}
+REVIEW_CONFIDENCE_THRESHOLD = 0.5
 
 # ── Singleton holders ───────────────────────────────────────────────
-_svm_pipeline = None
 _ft_model = None
 _ft_tokenizer = None
 _lora_model = None
 _lora_tokenizer = None
-_zeroshot_pipeline = None
-
-
-# ── SVM (TF-IDF + SVM) ─────────────────────────────────────────────
-def _load_svm():
-    global _svm_pipeline
-    if _svm_pipeline is None:
-        import joblib
-        pkl_path = MODELS_DIR / "multilingual_grievance_svm_pipeline.pkl"
-        logger.info("Loading SVM pipeline from %s", pkl_path)
-        _svm_pipeline = joblib.load(pkl_path)
-    return _svm_pipeline
-
-
-def predict_svm(text: str) -> dict:
-    t0 = time.time()
-    pipe = _load_svm()
-    pred_label = pipe.predict([text])[0]
-    latency_ms = int((time.time() - t0) * 1000)
-
-    # Try to get decision function scores (SVM margin)
-    confidence = 0.0
-    scores_dict = {}
-    try:
-        decision = pipe.decision_function([text])[0]
-        # Convert SVM margins to pseudo-probabilities via softmax
-        exp_d = np.exp(decision - np.max(decision))
-        probs = exp_d / exp_d.sum()
-        classes = list(pipe.classes_)
-        for i, cls in enumerate(classes):
-            scores_dict[cls] = round(float(probs[i]), 4)
-        pred_idx = classes.index(pred_label)
-        confidence = float(probs[pred_idx])
-    except Exception:
-        confidence = 0.5
-
-    return {
-        "modelKey": "svm",
-        "modelName": "TF-IDF + SVM",
-        "kind": "svm",
-        "predictedCategory": pred_label,
-        "confidence": round(confidence, 4),
-        "confidenceLabel": f"margin {confidence:.2f}",
-        "latencyMs": latency_ms,
-        "latencyLabel": f"{latency_ms} ms",
-        "note": "Fast linear n-gram baseline.",
-        "scores": scores_dict,
-    }
-
-
 # ── Fine-tuned mDeBERTa ────────────────────────────────────────────
 def _load_fine_tuned():
     global _ft_model, _ft_tokenizer
@@ -128,6 +80,38 @@ def predict_fine_tuned(text: str) -> dict:
     }
 
 
+def _load_compatible_lora_config(adapter_path: str):
+    from peft import LoraConfig
+
+    config_path = Path(adapter_path) / "adapter_config.json"
+    with config_path.open(encoding="utf-8") as config_file:
+        adapter_config = json.load(config_file)
+
+    supported_parameters = set(inspect.signature(LoraConfig).parameters)
+    config_arguments = {}
+    unsupported_active = []
+    for key, value in adapter_config.items():
+        if key in supported_parameters:
+            config_arguments[key] = value
+            continue
+
+        if key == "peft_version":
+            continue
+        if key == "qalora_group_size" and adapter_config.get("use_qalora") is False:
+            continue
+        if value is None or value is False or value == {} or value == []:
+            continue
+        unsupported_active.append(key)
+
+    if unsupported_active:
+        raise ValueError(
+            "The installed PEFT version does not support active adapter options: "
+            + ", ".join(sorted(unsupported_active))
+        )
+
+    return LoraConfig(**config_arguments)
+
+
 # ── LoRA mDeBERTa (primary) ────────────────────────────────────────
 def _load_lora():
     global _lora_model, _lora_tokenizer
@@ -147,7 +131,8 @@ def _load_lora():
             num_labels=6,
             ignore_mismatched_sizes=True,
         )
-        _lora_model = PeftModel.from_pretrained(base_model, adapter_path)
+        adapter_config = _load_compatible_lora_config(adapter_path)
+        _lora_model = PeftModel.from_pretrained(base_model, adapter_path, config=adapter_config)
         _lora_model = _lora_model.merge_and_unload()
         _lora_model.eval()
     return _lora_model, _lora_tokenizer
@@ -177,43 +162,6 @@ def predict_lora(text: str) -> dict:
         "latencyMs": latency_ms,
         "latencyLabel": f"{latency_ms / 1000:.2f} s",
         "note": "Main model for Bangla & dialect script.",
-        "scores": scores_dict,
-    }
-
-
-# ── Zero-shot mDeBERTa ─────────────────────────────────────────────
-def _load_zeroshot():
-    global _zeroshot_pipeline
-    if _zeroshot_pipeline is None:
-        from transformers import pipeline
-
-        logger.info("Loading zero-shot mDeBERTa pipeline")
-        _zeroshot_pipeline = pipeline(
-            "zero-shot-classification",
-            model="MoritzLaurer/mDeBERTa-v3-base-mnli-xnli",
-        )
-    return _zeroshot_pipeline
-
-
-def predict_zero_shot(text: str) -> dict:
-    t0 = time.time()
-    pipe = _load_zeroshot()
-    result = pipe(text, candidate_labels=LABEL_LIST, multi_label=False)
-    latency_ms = int((time.time() - t0) * 1000)
-
-    pred_label = result["labels"][0]
-    pred_conf = result["scores"][0]
-    scores_dict = {label: round(score, 4) for label, score in zip(result["labels"], result["scores"])}
-
-    return {
-        "modelKey": "zero_shot",
-        "modelName": "Zero-shot mDeBERTa",
-        "kind": "zero_shot",
-        "predictedCategory": pred_label,
-        "confidence": round(pred_conf, 4),
-        "latencyMs": latency_ms,
-        "latencyLabel": f"{latency_ms / 1000:.2f} s",
-        "note": "No training; reads label semantics as waste.",
         "scores": scores_dict,
     }
 
@@ -250,7 +198,7 @@ def predict_qwen(text: str) -> dict:
         )
 
         response = client.chat.completions.create(
-            model="qwen/qwen3-8b",
+            model="qwen/qwen3.8-27b",
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": f"Classify this complaint:\n{text}"},
@@ -325,10 +273,8 @@ def predict_qwen(text: str) -> dict:
 
 # ── Unified interface ───────────────────────────────────────────────
 MODEL_PREDICTORS = {
-    "svm": predict_svm,
     "fine_tuned": predict_fine_tuned,
     "lora": predict_lora,
-    "zero_shot": predict_zero_shot,
     "qwen": predict_qwen,
 }
 
@@ -361,20 +307,22 @@ def predict_all(text: str, model_keys: Optional[list[str]] = None) -> list[dict]
 
 def determine_primary_category(predictions: list[dict]) -> dict:
     """
-    Choose the final category from model predictions.
-    Primary model = LoRA mDeBERTa. If LoRA and Qwen disagree → needs_review.
+    Choose the highest-confidence successful prediction across the active models.
+    Any disagreement remains flagged for human review.
     """
-    available_predictions = [p for p in predictions if not p.get("error")]
-    lora_pred = next((p for p in available_predictions if p["modelKey"] == "lora"), None)
-    qwen_pred = next((p for p in available_predictions if p["modelKey"] == "qwen"), None)
+    available_predictions = []
+    for prediction in predictions:
+        if prediction.get("error") or prediction.get("predictedCategory") not in LABEL_LIST:
+            continue
+        try:
+            confidence = float(prediction["confidence"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not np.isfinite(confidence) or not 0 <= confidence <= 1:
+            continue
+        available_predictions.append({**prediction, "confidence": confidence})
 
-    if lora_pred:
-        primary = lora_pred
-    elif qwen_pred:
-        primary = qwen_pred
-    elif available_predictions:
-        primary = max(available_predictions, key=lambda p: p.get("confidence", 0))
-    else:
+    if not available_predictions:
         return {
             "category": "Water",
             "confidence": 0.0,
@@ -383,17 +331,19 @@ def determine_primary_category(predictions: list[dict]) -> dict:
             "error": "All classifiers failed or were unavailable.",
         }
 
-    needs_review = False
+    primary = max(available_predictions, key=lambda prediction: prediction["confidence"])
+    predictions_by_model = {prediction["modelKey"]: prediction for prediction in available_predictions}
+    fine_tuned_pred = predictions_by_model.get("fine_tuned")
+    lora_pred = predictions_by_model.get("lora")
+    qwen_pred = predictions_by_model.get("qwen")
+    categories = {prediction["predictedCategory"] for prediction in available_predictions}
+    needs_review = len(available_predictions) < len(MODEL_PREDICTORS)
     reason = primary.get("note", "")
 
-    # Check if LoRA and Qwen disagree
-    if lora_pred and qwen_pred:
-        if lora_pred["predictedCategory"] != qwen_pred["predictedCategory"]:
-            needs_review = True
-            reason = qwen_pred.get("note", reason)
+    if len(categories) > 1:
+        needs_review = True
 
-    # Low confidence → needs review
-    if primary["confidence"] < 0.5:
+    if primary["confidence"] < REVIEW_CONFIDENCE_THRESHOLD:
         needs_review = True
 
     return {
@@ -401,6 +351,8 @@ def determine_primary_category(predictions: list[dict]) -> dict:
         "confidence": primary["confidence"],
         "reason": reason,
         "needsReview": needs_review,
+        "fineTunedPred": fine_tuned_pred["predictedCategory"] if fine_tuned_pred else None,
+        "fineTunedConf": fine_tuned_pred["confidence"] if fine_tuned_pred else None,
         "loraPred": lora_pred["predictedCategory"] if lora_pred else None,
         "loraConf": lora_pred["confidence"] if lora_pred else None,
         "qwenPred": qwen_pred["predictedCategory"] if qwen_pred else None,

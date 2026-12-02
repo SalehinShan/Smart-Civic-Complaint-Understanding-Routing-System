@@ -29,16 +29,6 @@ export function SubmissionConfirmationPage({
   const [smsPhone, setSmsPhone] = useState(complaint.phone || '');
 
   const meta = CATEGORY_MAP[complaint.category];
-  const modelsAgree =
-    complaint.loraPred !== null &&
-    complaint.qwenPred !== null &&
-    complaint.loraPred === complaint.qwenPred;
-  const modelComparisonSummary =
-    complaint.loraPred === null || complaint.qwenPred === null
-      ? 'One or more comparison models are unavailable; the result uses available classifiers.'
-      : modelsAgree
-        ? '✓ LoRA mDeBERTa and Qwen agree'
-        : `Flagged for review (LoRA: ${complaint.loraPred}, Qwen: ${complaint.qwenPred})`;
 
   useEffect(() => {
     return bindModalLightDismiss(smsDialogRef.current);
@@ -86,7 +76,10 @@ export function SubmissionConfirmationPage({
             {t.submittedTitle}
           </h1>
           <p style={{ margin: '0.15rem 0 0', fontSize: '0.86rem', color: 'var(--text-secondary)' }}>
-            Submitted {complaint.createdAt} · auto-routed to the right department
+            Submitted {complaint.createdAt}
+            {complaint.needsReview
+              ? ' · flagged for review before routing'
+              : ' · auto-routed to the right department'}
           </p>
         </div>
       </div>
@@ -188,7 +181,9 @@ export function SubmissionConfirmationPage({
                   />
                 </div>
                 <div style={{ fontSize: '0.77rem', color: 'var(--text-secondary)' }}>
-                  {modelComparisonSummary}
+                  {complaint.needsReview
+                    ? 'This result has been flagged for review.'
+                    : 'The category was selected from the model predictions.'}
                 </div>
               </div>
             </div>
